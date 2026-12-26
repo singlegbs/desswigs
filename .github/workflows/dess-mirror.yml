@@ -1,0 +1,110 @@
+name: Capture published Dess Wigs
+on:
+  push:
+    paths:
+      - '.github/workflows/dess-mirror.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SOURCE: 'https://invigorated-background-318455.framer.app/'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture and localize published files
+        run: |
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.parse import urlsplit,urljoin,unquote
+          from urllib.request import urlopen,Request
+          from pathlib import Path
+          import re,os,html,json,hashlib,xml.etree.ElementTree as ET
+          start=os.environ['SOURCE'].rstrip('/')+'/'
+          origin=urlsplit(start).netloc
+          hosts={origin,'framerusercontent.com','fonts.gstatic.com','fonts.googleapis.com','images.pexels.com','app.framerstatic.com','images.unsplash.com'}
+          base='/desswigs/'
+          absolute=re.compile(r'''https?://[^\s<>"'`\\),]+''')
+          localmod=re.compile(r'''["'](\.{1,2}/[^"'\s]+\.(?:m?js|css|json|wasm|woff2?|png|webp|svg)(?:\?[^"'\s]*)?)["']''',re.I)
+          attr=re.compile(r'''(\b(?:href|src|poster|action)\s*=\s*["'])(/(?!/)[^"']*)(["'])''',re.I)
+          assetext=re.compile(r'\.(?:m?js|css|json|wasm|woff2?|ttf|otf|png|jpe?g|webp|avif|svg|gif|ico|mp4|webm|pdf)$',re.I)
+          queue={start}
+          seen=set()
+          failed={}
+          def get(url):
+              try:
+                  with urlopen(Request(url,headers={'User-Agent':'Mozilla/5.0 DessWigsMirror'}),timeout=18) as f:
+                      if urlsplit(f.geturl()).netloc not in hosts: return url,None,'redirect outside asset hosts'
+                      b=f.read(16_000_001)
+                      if len(b)>16_000_000: return url,None,'asset exceeds 16 MB'
+                      return url,b,f.headers.get_content_type()
+              except Exception as ex: return url,None,str(ex)
+          def path_for(url):
+              p=urlsplit(url)
+              parts=[unquote(x) for x in p.path.split('/') if x]
+              if any(x in ('.','..') or '/' in x or '\\' in x for x in parts): raise ValueError('invalid asset path')
+              safe=[re.sub(r'[^A-Za-z0-9_.~-]','_',x) for x in parts]
+              if p.netloc==origin:
+                  loc='/'.join(safe)
+                  return loc if loc and assetext.search(loc) else (loc+'/' if loc else '')+'index.html'
+              if not safe: safe=['asset']
+              if p.netloc=='fonts.googleapis.com': safe[-1]+='-'+hashlib.sha256(p.query.encode()).hexdigest()[:12]+'.css'
+              return '/'.join(['assets','framer-mirror',p.netloc]+safe)
+          def add(value):
+              value=html.unescape(value).split('#',1)[0]
+              pp=urlsplit(value)
+              if pp.scheme=='https' and pp.netloc in hosts and (pp.netloc==origin or pp.netloc=='fonts.googleapis.com' or assetext.search(pp.path)):
+                  if pp.netloc not in {'fonts.googleapis.com','images.pexels.com'}: value=value.split('?',1)[0]
+                  if pp.netloc==origin and (not assetext.search(pp.path)) and not value.endswith('/'): value+='/';
+                  if value not in seen: queue.add(value)
+                  return base+path_for(value).removesuffix('index.html') if path_for(value).endswith('index.html') else base+path_for(value)
+              return None
+          _,xml,_=get(urljoin(start,'sitemap.xml'))
+          if xml:
+              try:
+                  for node in ET.fromstring(xml).iter():
+                      if node.tag.endswith('}loc') and node.text and urlsplit(node.text).netloc==origin: add(node.text)
+              except ET.ParseError: pass
+          with ThreadPoolExecutor(12) as pool:
+              while queue and len(seen)<1200:
+                  batch=sorted(queue)[:min(50,1200-len(seen))]; queue.difference_update(batch); seen.update(batch)
+                  for url,data,kind in pool.map(get,batch):
+                      if data is None:
+                          failed[url]=kind; continue
+                      dest=Path(path_for(url))
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      if kind in {'text/html','text/css','application/javascript','text/javascript','application/json'} or dest.suffix in {'.mjs','.js','.css'}:
+                          text=data.decode('utf-8','replace')
+                          if dest.suffix in {'.js','.mjs','.css'}:
+                              for match in localmod.finditer(text): add(urljoin(url,match[1]))
+                          def abs_url(m):
+                              raw=m[0].rstrip(';')
+                              pp=urlsplit(html.unescape(raw))
+                              if pp.netloc==origin and pp.path in {'/robots.txt','/sitemap.xml'}: return m[0]
+                              return (add(raw) or raw)+m[0][len(raw):]
+                          text=absolute.sub(abs_url,text)
+                          if kind=='text/html':
+                              def rel_url(m):
+                                  return m[1]+(m[2] if m[2].startswith(base) else add(urljoin(start,m[2])) or m[2])+m[3]
+                              text=attr.sub(rel_url,text)
+                          data=text.encode()
+                      dest.write_bytes(data)
+          if not Path('index.html').exists() or start in failed: raise SystemExit('Home failed: '+str(failed.get(start)))
+          home=Path('index.html').read_text()
+          if not re.search(r'Dess Wigs',home,re.I): raise SystemExit('Home is not the Dess Wigs storefront')
+          if queue: failed['asset queue']='1200-file safety limit reached'
+          Path('.nojekyll').touch()
+          Path('mirror-report.json').write_text(json.dumps({'source':start,'requested':len(seen),'failed':failed},indent=2))
+          print(f'Captured {len(seen)-len(failed)} of {len(seen)} attempted resources')
+          for u,m in failed.items(): print(u,m)
+          PY
+      - name: Commit the mirror to main
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- .
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Mirror published Dess Wigs storefront and assets'
+          git push origin HEAD:main
