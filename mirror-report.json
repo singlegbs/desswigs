@@ -1,0 +1,8 @@
+{
+  "source": "https://invigorated-background-318455.framer.app/",
+  "requested": 144,
+  "failed": {
+    "https://invigorated-background-318455.framer.app/blog/how-to-close-the-month-in-two-days/": "<urlopen error [Errno 104] Connection reset by peer>",
+    "https://framerusercontent.com/node_modules/dataloader/index.js": "HTTP Error 403: Forbidden"
+  }
+}
